@@ -56,11 +56,142 @@
   const sorts=[["title","Nome A–Z"],["high","Maior nota"],["low","Menor nota"],["new","Mais recentes"]];
   let store,SQL, state={tab:"all",folder:0,query:"",kinds:new Set(),sort:"title",list:false,selected:new Set(),selecting:false,compact:false};
   const dialog=$("#dialog"), dc=$("#dialog-content");
+  let shared=null;
   let imageURLs=new Map();
+  const reduced=()=>matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let scene=null;
+  function cancelScene() {
+    if(!scene) return;
+    for(const a of scene.animations) a.cancel();
+    scene.layer.remove();scene=null;
+  }
+  function captureScene() {
+    cancelScene();
+    if(reduced()) return null;
+    const layer=el("div",{class:"scene-snapshot","aria-hidden":"true",inert:true});
+    for(const node of [$("#header"),$("#main")]) {
+      const r=node.getBoundingClientRect(), clone=node.cloneNode(true);
+      clone.removeAttribute("id");
+      if(node.id==="header") clone.querySelector(".top").style.visibility="hidden";
+      const css=getComputedStyle(node);
+      Object.assign(clone.style,{position:"absolute",left:r.left+"px",top:r.top+"px",
+        width:r.width+"px",height:r.height+"px",padding:css.padding,margin:"0"});
+      layer.append(clone);
+    }
+    document.body.append(layer);
+    return {layer,animations:[]};
+  }
+  function playScene(previous) {
+    if(reduced()) return;
+    if(!previous) previous={layer:el("div",{class:"scene-snapshot","aria-hidden":"true"}),animations:[]};
+    scene=previous;
+    if(previous.layer.isConnected) {
+      previous.animations.push(previous.layer.animate([
+        {opacity:1,transform:"perspective(1000px) rotateY(0deg)"},
+        {opacity:0,transform:"perspective(1000px) rotateY(3deg)"}
+      ],{duration:140,easing:"cubic-bezier(.42,0,.58,1)",fill:"both"}));
+    }
+    const delay=previous.layer.isConnected?155:0;
+    const sections=[...$("#header").querySelectorAll(".heading,.sub,.toolbar"),
+      ...$("#main").querySelectorAll(".filters,.section-head,.folder-row,.empty")];
+    const tiles=[...$("#main").querySelectorAll(".card")].slice(0,12);
+    const add=(node,wait,distance)=>previous.animations.push(node.animate([
+      {opacity:0,transform:"translateY("+distance+"px)"},
+      {opacity:1,transform:"translateY(0)"}
+    ],{duration:240,delay:wait,easing:"cubic-bezier(.215,.61,.355,1)",fill:"both"}));
+    sections.forEach((node,i)=>add(node,delay+Math.min(i,4)*30,14));
+    tiles.forEach((node,i)=>add(node,delay+i*20,14));
+    const current=previous;
+    Promise.allSettled(previous.animations.map(a=>a.finished)).then(()=>{
+      if(scene===current) cancelScene();
+    });
+  }
+  function captureResults() {
+    cancelScene();
+    if(reduced()) return null;
+    const node=$("#main .grid") || $("#main .empty");
+    if(!node) return null;
+    const r=node.getBoundingClientRect(), layer=el("div",{class:"results-snapshot","aria-hidden":"true",inert:true});
+    Object.assign(layer.style,{left:r.left+"px",top:Math.max(0,r.top)+"px",width:r.width+"px",
+      height:Math.max(0,Math.min(innerHeight,r.bottom)-Math.max(0,r.top))+"px"});
+    const clone=node.cloneNode(true);
+    if(r.top<0) clone.style.transform="translateY("+r.top+"px)";
+    layer.append(clone);document.body.append(layer);
+    return {layer,animations:[]};
+  }
+  function playResults(previous) {
+    if(!previous || reduced()) return;
+    scene=previous;
+    previous.animations.push(previous.layer.animate([{opacity:1},{opacity:0}],
+      {duration:140,easing:"ease-in-out",fill:"both"}));
+    const targets=[...$("#main").querySelectorAll(".card,.empty")].filter(n=>{
+      const r=n.getBoundingClientRect();return r.bottom>0 && r.top<innerHeight;
+    });
+    targets.forEach((node,i)=>previous.animations.push(node.animate([
+      {opacity:0,transform:"translateY(14px)"},{opacity:1,transform:"translateY(0)"}
+    ],{duration:240,delay:155+Math.min(i,11)*20,easing:"cubic-bezier(.215,.61,.355,1)",fill:"both"})));
+    Promise.allSettled(previous.animations.map(a=>a.finished)).then(()=>{if(scene===previous) cancelScene();});
+  }
+  function changeResults(action) {
+    const previous=captureResults();
+    action();renderMain();playResults(previous);
+  }
+  function springFrames(dx,dy) {
+    return Array.from({length:31},(_,i)=>{
+      const t=i/30, seconds=t*.42;
+      const p=i===30?1:1-Math.exp(-16*seconds)*(Math.cos(12*seconds)+(4/3)*Math.sin(12*seconds));
+      return {offset:t,transform:"translate("+dx*(1-p)+"px,"+dy*(1-p)+"px)"};
+    });
+  }
+  for(const event of ["pointerdown","wheel","keydown"]) document.addEventListener(event,cancelScene,{capture:true,passive:true});
+  document.addEventListener("pointerdown",e=>{
+    if(reduced() || !e.target.closest("button") || e.button!==0) return;
+    const ring=el("span",{class:"press-ring","aria-hidden":"true"});
+    Object.assign(ring.style,{left:e.clientX+"px",top:e.clientY+"px"});
+    document.body.append(ring);
+    const a=ring.animate([{transform:"translate(-50%,-50%) scale(.3)",opacity:.5},
+      {transform:"translate(-50%,-50%) scale(1)",opacity:0}],{duration:180,easing:"ease-out"});
+    a.finished.catch(()=>{}).finally(()=>ring.remove());
+  },true);
   function openDialog(title,body) {
-    dc.replaceChildren(el("div",{class:"dialog-head"},el("h2",{text:title}),button("Fechar",()=>dialog.close(),"icon-btn","close")),body);
+    clearShared();
+    dc.replaceChildren(el("div",{class:"dialog-head"},el("h2",{text:title}),button("Fechar",closeDialog,"icon-btn","close")),body);
     if(!dialog.open) dialog.showModal();
   }
+  function clearShared() {
+    if(!shared) return;
+    if(shared.animation) shared.animation.cancel();
+    if(shared.clone) shared.clone.remove();
+    shared.target.style.visibility="";
+    dialog.classList.remove("shared-open");shared=null;
+  }
+  function movePhoto(source,target,reverse=false) {
+    if(reduced() || !source.isConnected || !target.isConnected) return Promise.resolve();
+    dialog.classList.add("shared-open");
+    const a=source.getBoundingClientRect(), b=target.getBoundingClientRect(), d=dialog.getBoundingClientRect();
+    const clone=target.cloneNode(true);clone.classList.add("shared-photo");
+    Object.assign(clone.style,{left:(b.left-d.left)+"px",top:(b.top-d.top)+"px",width:b.width+"px",height:b.height+"px"});
+    dialog.append(clone);target.style.visibility="hidden";
+    const from="translate("+(a.left-b.left)+"px,"+(a.top-b.top)+"px) scale("+a.width/b.width+","+a.height/b.height+")";
+    const frames=[{transform:from},{transform:"translate(0,0) scale(1,1)"}];
+    const animation=clone.animate(reverse?frames.reverse():frames,{duration:400,easing:"cubic-bezier(.65,0,.35,1)",fill:"both"});
+    shared={source,target,clone,animation};
+    const current=shared;
+    return animation.finished.catch(()=>{}).then(()=>{
+      if(shared!==current) return;
+      clone.remove();target.style.visibility="";dialog.classList.remove("shared-open");
+      current.clone=null;current.animation=null;
+    });
+  }
+  async function closeDialog() {
+    if(shared && shared.source.isConnected && !reduced()) {
+      const {source,target}=shared;clearShared();
+      await movePhoto(source,target,true);
+    }
+    dialog.close();
+  }
+  dialog.addEventListener("cancel",e=>{e.preventDefault();run(closeDialog);});
+  dialog.addEventListener("close",clearShared);
   function menu(title,entries) {
     const body=el("div",{class:"menu-list"});
     for(const [label,symbol,fn,detail] of entries) {
@@ -77,8 +208,10 @@
     await store.persist(); renderMain(); if(message) toast(message);
   }
   function navigate(tab,folder=0) {
+    const previous=captureScene();
     state.tab=tab;state.folder=folder;state.query="";state.kinds.clear();state.selecting=false;state.selected.clear();
-    renderHeader(); renderNav(); renderMain(true); window.scrollTo({top:0,behavior:"instant"});
+    renderHeader(); renderNav(); renderMain(); window.scrollTo({top:0,behavior:"instant"});
+    playScene(previous);
   }
   function title() {
     if(state.tab==="folders" && state.folder) return (store.folders().find(f=>f.id===state.folder)||{}).name || "Pasta";
@@ -88,7 +221,7 @@
     const h=$("#header");
     const search=el("input",{type:"search",placeholder:"Buscar na biblioteca",value:state.query,"aria-label":"Buscar na biblioteca",
       on:{input:e=>{state.query=e.target.value;renderMain();}}});
-    h.replaceChildren(
+    h.replaceChildren(...[
       el("div",{class:"top"},el("div",{class:"brand"},el("img",{src:"./icons/icon-192.png",alt:""}),"medias."),
         button("Configurações e backup",settings,"icon-btn","settings")),
       state.tab==="folders" && state.folder ? button("Todas as pastas",()=>navigate("folders"),"soft","back"):null,
@@ -96,7 +229,7 @@
       el("p",{class:"sub",text:state.tab==="planned"?"Obras que você pretende assistir.":state.tab==="watched"?"Seu histórico de obras avaliadas.":state.tab==="folders"?"Organize sua coleção em pastas.":"Sua coleção pessoal de mídias."}),
       el("div",{class:"toolbar"},el("label",{class:"search"},icon("search"),search),
         button("Adicionar",()=>state.tab==="folders"&&!state.folder?folderEditor():addMenu(),"primary","plus"))
-    );
+    ].filter(Boolean));
   }
   function renderNav() {
     const nav=$("#nav"); nav.classList.toggle("compact",state.compact);
@@ -162,7 +295,7 @@
       el("div",{class:"meta",text:[w.kind,w.year].filter(Boolean).join(" · ")}));
     const b=el("button",{type:"button",class:"card"+(selected?" selected":""),style:{"--i":String(i)},
       on:{click:()=>{if(b.dataset.held==="1"){b.dataset.held="";return;}
-        if(state.selecting) toggleSelect(w.id); else details(w.id);},
+        if(state.selecting) toggleSelect(w.id); else details(w.id,c);},
       contextmenu:e=>{e.preventDefault(); if(!state.selecting) toggleSelect(w.id);}}},c,info);
     let timer=null,origin=null;
     b.addEventListener("pointerdown",e=>{
@@ -174,22 +307,70 @@
     for(const event of ["pointerup","pointercancel","pointerleave"]) b.addEventListener(event,stop);
     return b;
   }
-  function filters(items,previous) {
-    const count=el("div",{class:"count"},el("strong",{text:String(items.length)}),el("small",{text:items.length===1?"obra":"obras"}));
-    const line=el("div",{class:"filters","aria-label":"Filtrar por tipo"},count);
+  function filters(items,previous,oldCount,oldWidth) {
+    const digits=el("strong",{class:"digits"});
+    const before=String(oldCount ?? items.length).padStart(String(items.length).length," ");
+    const after=String(items.length).padStart(before.length," ");
+    for(let i=0;i<after.length;i++) {
+      const slot=el("span",{class:"digit-slot"},el("span",{class:"digit-new",text:after[i]}));
+      if(before[i]!==after[i] && !reduced()) {
+        const old=el("span",{class:"digit-old",text:before[i]});slot.append(old);
+        const opt={duration:340,delay:i*40,easing:"cubic-bezier(.215,.61,.355,1)",fill:"both"};
+        const a=old.animate([{transform:"translateY(0)"},{transform:"translateY(-110%)"}],opt);
+        const b=slot.firstChild.animate([{transform:"translateY(110%)"},{transform:"translateY(0)"}],opt);
+        Promise.allSettled([a.finished,b.finished]).then(()=>{old.remove();a.cancel();b.cancel();});
+      }
+      digits.append(slot);
+    }
+    const surface=el("span",{class:"count-surface","aria-hidden":"true"});
+    const count=el("div",{class:"count","data-count":String(items.length)},surface,digits,el("small",{text:items.length===1?"obra":"obras"}));
+    const bridge=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    bridge.setAttribute("class","filter-bridge");bridge.setAttribute("aria-hidden","true");
+    const path=document.createElementNS("http://www.w3.org/2000/svg","path");bridge.append(path);
+    const line=el("div",{class:"filters","aria-label":"Filtrar por tipo"},bridge,count);
     for(const kind of kinds) {
       const active=state.kinds.has(kind);
       const chip=el("button",{type:"button",class:"chip"+(active?" active":""),"aria-pressed":String(active),text:kind,
-        on:{click:()=>{if(active) state.kinds.delete(kind); else state.kinds.add(kind);renderMain();}}});
+        on:{click:()=>changeResults(()=>{if(active) state.kinds.delete(kind); else state.kinds.add(kind);})}});
       chip.dataset.kind=kind;
       if(active) count.append(chip); else line.append(chip);
     }
     requestAnimationFrame(()=>{
-      if(matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      if(reduced() || !line.isConnected) return;
+      const width=count.getBoundingClientRect().width;
+      if(oldWidth && width && Math.abs(oldWidth-width)>1) surface.animate([
+        {transform:"scaleX("+oldWidth/width+")"},{transform:"scaleX(1)"}
+      ],{duration:420,easing:"cubic-bezier(.2,.8,.2,1)"});
+      const moving=[];
       for(const chip of line.querySelectorAll(".chip")) {
         const old=previous.get(chip.dataset.kind), now=chip.getBoundingClientRect();
-        if(old) chip.animate([{transform:"translate("+(old.x-now.x)+"px,"+(old.y-now.y)+"px)"},{transform:"translate(0,0)"}],
-          {duration:360,easing:"cubic-bezier(.22,1,.36,1)"});
+        if(old) {
+          chip.animate(springFrames(old.rect.x-now.x,old.rect.y-now.y),{duration:420});
+          if(old.active!==chip.classList.contains("active")) {
+            chip.animate([{color:old.color},{color:getComputedStyle(chip).color}],{duration:420});
+            moving.push(chip);
+          }
+        }
+      }
+      if(moving.length) {
+        const start=performance.now();
+        const draw=()=>{
+          if(!line.isConnected) return;
+          const base=bridge.getBoundingClientRect(), surface=count.getBoundingClientRect();
+          let shape="";
+          for(const chip of moving) {
+            const r=chip.getBoundingClientRect(), a=surface.right-base.left-4, b=r.left-base.left+4;
+            if(b<=a || b-a>65 || Math.abs(r.y-surface.y)>12) continue;
+            const y=surface.y+surface.height/2-base.y, mid=(a+b)/2;
+            shape+="M "+a+" "+(y-14)+" C "+(a+8)+" "+(y-14)+" "+(mid-5)+" "+(y-4)+" "+mid+" "+(y-4)+
+              " C "+(mid+5)+" "+(y-4)+" "+(b-8)+" "+(y-14)+" "+b+" "+(y-14)+
+              " L "+b+" "+(y+14)+" C "+(b-8)+" "+(y+14)+" "+(mid+5)+" "+(y+4)+" "+mid+" "+(y+4)+
+              " C "+(mid-5)+" "+(y+4)+" "+(a+8)+" "+(y+14)+" "+a+" "+(y+14)+" Z ";
+          }
+          path.setAttribute("d",shape);
+          if(performance.now()-start<440) requestAnimationFrame(draw); else path.setAttribute("d","");
+        };
+        requestAnimationFrame(draw);
       }
     });
     return line;
@@ -222,11 +403,15 @@
   }
   function renderMain(enter=false) {
     const main=$("#main"), old=new Map();
-    main.querySelectorAll(".chip").forEach(c=>old.set(c.dataset.kind,c.getBoundingClientRect()));
+    const oldCount=main.querySelector(".count")?.dataset.count;
+    const oldWidth=main.querySelector(".count")?.getBoundingClientRect().width;
+    main.querySelectorAll(".chip").forEach(c=>old.set(c.dataset.kind,{
+      rect:c.getBoundingClientRect(),active:c.classList.contains("active"),color:getComputedStyle(c).color
+    }));
     const scroll=main.querySelector(".filters")?.scrollLeft || 0;
     if(state.tab==="folders" && !state.folder) {main.replaceChildren(folderList());return;}
     const items=visible(), content=el("div",{class:enter?"page-enter":""});
-    content.append(filters(items,old));
+    content.append(filters(items,old,oldCount,oldWidth));
     const actions=el("div",{class:"actions"});
     if(state.selecting) {
       actions.append(button("Selecionar tudo",()=>{items.forEach(w=>state.selected.add(w.id));renderMain();},"soft"),
@@ -328,7 +513,7 @@
     });});
     openDialog(w.id?"Editar obra":"Nova obra",form);
   }
-  function details(id) {
+  function details(id,source) {
     const w=store.list().find(x=>x.id===id);if(!w) return;
     const score=w.watch_state==="planned"?w.expected_rating:w.rating;
     const info=el("div",{},el("h3",{text:w.title}),el("p",{class:"sub",text:[w.kind,w.year].filter(Boolean).join(" · ")}),
@@ -346,6 +531,7 @@
         },"secondary"),
         button("Editar",()=>editor(w),"primary","edit")));
     openDialog("Detalhes",body);
+    if(source) run(()=>movePhoto(source,body.querySelector(".detail .cover")));
   }
   function settings() {
     menu("Configurações",[
@@ -463,7 +649,7 @@
     if(localStorage.getItem("medias-theme")==="light") document.body.classList.add("light");
     SQL=await initSqlJs({locateFile:()=>new URL("./vendor/sql-wasm.wasm",location.href).href});
     store=await MediaStore.Store.open(SQL);
-    renderHeader();renderNav();renderMain(true);
+    renderHeader();renderNav();renderMain();playScene(null);
     if("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(()=>toast("O modo offline não pôde ser ativado."));
   }
   start().catch(e=>{
